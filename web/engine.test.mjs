@@ -350,4 +350,25 @@ await be.replayAction({ symbol: 1, action: 'stop' });
   delete globalThis.fetch;
   console.log('ok   remote backend: request header, token and close parameters');
 }
+
+test('smc: bullish sweep + CHoCH signal with 1:2 TP', () => {
+  const bars = []; let ts = 1700000000;
+  const push = (o, h, l, c) => bars.push({ t: ts += 900, o, h, l, c, v: 1 });
+  for (let i = 0; i < 30; i++) push(3595, 3598, 3592, 3596);
+  push(3596, 3597, 3590, 3593); // swing low 3590
+  push(3593, 3599, 3593, 3597); // intervening high 3599 = CHoCH line
+  push(3597, 3598, 3593, 3595);
+  push(3595, 3596, 3588, 3594); // sweep below 3590, close back inside
+  push(3594, 3601, 3593, 3600); // CHoCH close above 3599
+  const h1 = []; let th = 1700000000;
+  for (let i = 0; i < 60; i++) { const b = 3550 + i * 1.2 + Math.sin(i / 3) * 6; h1.push({ t: th += 3600, o: b, h: b + 4, l: b - 4, c: b + 2, v: 1 }); }
+  const r = OT.smcAnalyze(h1, bars);
+  assert.equal(r.signal.side, 'LONG');
+  assert.equal(r.signal.kind, 'sweep-choch');
+  assert.ok(r.signal.sl < 3588 && r.signal.tp > r.signal.entry);
+  assert.ok(Math.abs((r.signal.tp - r.signal.entry) / r.signal.risk - 2) < 1e-9);
+  const quiet = OT.smcAnalyze(h1, bars.slice(0, 33));
+  assert.equal(quiet.signal, null);
+});
+
 console.log(`\n${passed + 4} tests passed`);

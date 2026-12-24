@@ -992,10 +992,112 @@
     return new LocalBackend();
   }
 
+
+  // ---------- SMC (Smart Money Concepts) analysis ----------
+  // H1 market structure for bias, M15 liquidity sweep + CHoCH (reversal) or
+  // BOS + FVG (continuation) for the trigger. Mirrors the MocoSmcEA v1.02 rules:
+  // FVG is informative, not required; neutral H1 bias may still trade, trading
+  // against the bias never does. Bars are {t,o,h,l,c,v}, oldest first, closed bars only.
+  function swingPoints(bars, left = 2, right = 2) {
+    const highs = [], lows = [];
+    for (let i = left; i < bars.length - right; i++) {
+      let hi = true, lo = true;
+      for (let j = i - left; j <= i + right; j++) {
+        if (j === i) continue;
+        if (bars[j].h >= bars[i].h) hi = false;
+        if (bars[j].l <= bars[i].l) lo = false;
+      }
+      if (hi) highs.push({ i, t: bars[i].t, price: bars[i].h });
+      if (lo) lows.push({ i, t: bars[i].t, price: bars[i].l });
+    }
+    return { highs, lows };
+  }
+  function smcBias(h1) {
+    const { highs, lows } = swingPoints(h1);
+    if (highs.length < 2 || lows.length < 2) return { bias: 'NEUTRAL', highs, lows };
+    const hh = highs[highs.length - 1].price > highs[highs.length - 2].price;
+    const hl = lows[lows.length - 1].price > lows[lows.length - 2].price;
+    const lh = highs[highs.length - 1].price < highs[highs.length - 2].price;
+    const ll = lows[lows.length - 1].price < lows[lows.length - 2].price;
+    return { bias: hh && hl ? 'LONG' : lh && ll ? 'SHORT' : 'NEUTRAL', highs, lows };
+  }
+  const hasFvg = (bars, from, to, dir) => {
+    for (let i = Math.max(2, from); i <= Math.min(to, bars.length - 1); i++) {
+      if (dir > 0 && bars[i].l > bars[i - 2].h) return { top: bars[i].l, bottom: bars[i - 2].h };
+      if (dir < 0 && bars[i].h < bars[i - 2].l) return { top: bars[i - 2].l, bottom: bars[i].h };
+    }
+    return null;
+  };
+  function smcAnalyze(h1, m15, opts = {}) {
+    const rr = opts.rr ?? 2, maxRiskPct = opts.maxRiskPct ?? 0.004, freshBars = opts.freshBars ?? 8;
+    const { bias } = smcBias(h1);
+    const sw = swingPoints(m15);
+    const last = m15[m15.length - 1];
+    const levels = {
+      swingHigh: sw.highs.length ? sw.highs[sw.highs.length - 1].price : null,
+      swingLow: sw.lows.length ? sw.lows[sw.lows.length - 1].price : null,
+    };
+    const out = { bias, levels, price: last ? last.c : null, signal: null, note: '' };
+    if (!last || m15.length < 30) { out.note = 'not enough M15 bars'; return out; }
+    const mk = (side, kind, trigIdx, slRaw, extra) => {
+      const entry = m15[trigIdx].c, buf = Math.max(entry * 0.0002, entry * 0.00005);
+      const sl = side === 'LONG' ? slRaw - buf : slRaw + buf;
+      const risk = Math.abs(entry - sl);
+      if (risk < entry * 0.0003 || risk > entry * maxRiskPct) { out.note = `trigger seen but risk ${risk.toFixed(2)} outside cap`; return null; }
+      const tp = side === 'LONG' ? entry + risk * rr : entry - risk * rr;
+      return { side, kind, time: m15[trigIdx].t, entry, sl, tp, risk, rr,
+        id: `${side}-${kind}-${m15[trigIdx].t}`, ...extra };
+    };
+    // Reversal: sweep of a prior swing, close back inside, then CHoCH close.
+    for (const dir of [1, -1]) {
+      const side = dir > 0 ? 'LONG' : 'SHORT';
+      if (bias !== 'NEUTRAL' && bias !== side) continue;
+      const swings = dir > 0 ? sw.lows : sw.highs;
+      for (let s = m15.length - 1; s >= Math.max(5, m15.length - freshBars); s--) {
+        const prior = [...swings].reverse().find((w) => w.i < s - 1 && w.i >= s - 48);
+        if (!prior) continue;
+        const swept = dir > 0 ? (m15[s].l < prior.price && m15[s].c > prior.price)
+                              : (m15[s].h > prior.price && m15[s].c < prior.price);
+        if (!swept) continue;
+        // Intervening opposite extreme between the swing and the sweep = CHoCH line.
+        let line = dir > 0 ? -Infinity : Infinity;
+        for (let j = prior.i; j < s; j++) line = dir > 0 ? Math.max(line, m15[j].h) : Math.min(line, m15[j].l);
+        for (let c = s + 1; c <= Math.min(s + 6, m15.length - 1); c++) {
+          const choch = dir > 0 ? m15[c].c > line : m15[c].c < line;
+          if (!choch) continue;
+          const fvg = hasFvg(m15, s, c + 1, dir);
+          const sig = mk(side, 'sweep-choch', c, dir > 0 ? m15[s].l : m15[s].h,
+            { sweepPrice: prior.price, chochLine: line, fvg: !!fvg });
+          if (sig) { out.signal = sig; out.note = `${side} sweep + CHoCH${fvg ? ' + FVG' : ''}`; return out; }
+        }
+      }
+    }
+    // Continuation: BOS in bias direction with an FVG in the displacement leg.
+    if (bias !== 'NEUTRAL') {
+      const dir = bias === 'LONG' ? 1 : -1;
+      const swings = dir > 0 ? sw.highs : sw.lows;
+      const opp = dir > 0 ? sw.lows : sw.highs;
+      for (let c = m15.length - 1; c >= Math.max(5, m15.length - 4); c--) {
+        const prior = [...swings].reverse().find((w) => w.i < c - 1 && w.i >= c - 48);
+        if (!prior) continue;
+        const bos = dir > 0 ? m15[c].c > prior.price : m15[c].c < prior.price;
+        if (!bos) continue;
+        const fvg = hasFvg(m15, c - 3, c + 1, dir);
+        if (!fvg) continue;
+        const slRaw = dir > 0 ? fvg.bottom : fvg.top;
+        const sig = mk(bias, 'bos-fvg', c, slRaw, { bosPrice: prior.price, fvg: true });
+        if (sig) { out.signal = sig; out.note = `${bias} BOS + FVG continuation`; return out; }
+      }
+    }
+    out.note = bias === 'NEUTRAL' ? 'H1 neutral, waiting for sweep + CHoCH' : `H1 ${bias}, waiting for M15 trigger`;
+    return out;
+  }
+
   const OT = {
     SCALE, TF_SECS, INSTRUMENTS, resample, findBarIndex, ingestTick, sma, ema, rsi, macd, bollinger, atr, stochastic, vwap,
     notional, pnlMicro, feeMicro, toMicro, fromMicro, PaperEngine, EngineError, syntheticBook, linePriceAt, evaluateAlerts,
     Replay, minuteHistory, dailyHistory, LocalBackend, LiveBackend, ingestAligned, RemoteBackend, connect,
+    swingPoints, smcBias, smcAnalyze,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = OT;
   else root.OT = OT;
