@@ -426,9 +426,9 @@
       return Number(mixed >> 11n) / 9007199254740992;
     };
   }
-  const BASE = { 1: 96500, 2: 3420, 3: 218.5, 4: 2.45 };
-  const MVOL = { 1: 0.00055, 2: 0.0007, 3: 0.00095, 4: 0.00105 };
-  const VSCALE = { 1: 14, 2: 160, 3: 2400, 4: 180000 };
+  const BASE = { 1: 96500, 2: 3420, 3: 218.5, 4: 2.45, 5: 3600 };
+  const MVOL = { 1: 0.00055, 2: 0.0007, 3: 0.00095, 4: 0.00105, 5: 0.0003 };
+  const VSCALE = { 1: 14, 2: 160, 3: 2400, 4: 180000, 5: 50 };
   const seedFor = (sym, salt) => (0xA17C4A279E3779B9n ^ (big(sym) << 32n) ^ big(salt)) & MASK;
   function walk(rng, start, t0, step, count, vol, vs) {
     const bars = new Array(count);
@@ -451,6 +451,7 @@
     { id: 2, symbol: 'ETHUSD', base: 'ETH', quote: 'USD', tick: 0.01, maxLeverage: 20 },
     { id: 3, symbol: 'SOLUSD', base: 'SOL', quote: 'USD', tick: 0.01, maxLeverage: 10 },
     { id: 4, symbol: 'XRPUSD', base: 'XRP', quote: 'USD', tick: 0.0001, maxLeverage: 10 },
+    { id: 5, symbol: 'XAUUSD', base: 'XAU', quote: 'USD', tick: 0.01, maxLeverage: 20 },
   ];
   function minuteHistory(sym, minutes, endSec) {
     const endMin = Math.floor(endSec / 60) * 60;
@@ -737,8 +738,8 @@
   // the simulated LocalBackend.
   const BINANCE_REST = 'https://data-api.binance.vision';
   const BINANCE_WS = 'wss://data-stream.binance.vision/stream?streams=';
-  const LIVE_PAIRS = { 1: 'BTCUSDT', 2: 'ETHUSDT', 3: 'SOLUSDT', 4: 'XRPUSDT' };
-  const LIVE_TICKS = { 1: 0.01, 2: 0.01, 3: 0.01, 4: 0.0001 };
+  const LIVE_PAIRS = { 1: 'BTCUSDT', 2: 'ETHUSDT', 3: 'SOLUSDT', 4: 'XRPUSDT', 5: 'PAXGUSDT' };
+  const LIVE_TICKS = { 1: 0.01, 2: 0.01, 3: 0.01, 4: 0.0001, 5: 0.01 };
   const KLINE_LIMIT = 1000;
   const REFRESH_MS = 60000;
   // With no message for this long the stream counts as stale: prices stop moving the

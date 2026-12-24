@@ -262,7 +262,7 @@ await be.replayAction({ symbol: 1, action: 'stop' });
 {
   const now = Math.floor(Date.now() / 1000);
   const IV = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
-  const base = { BTCUSDT: 47000, ETHUSDT: 3000, SOLUSDT: 150, XRPUSDT: 0.5 };
+  const base = { BTCUSDT: 47000, ETHUSDT: 3000, SOLUSDT: 150, XRPUSDT: 0.5, PAXGUSDT: 3600 };
   const calls = [];
   const fakeFetch = async (url) => {
     calls.push(url);
@@ -282,7 +282,7 @@ await be.replayAction({ symbol: 1, action: 'stop' });
   class FakeWS { constructor(url) { this.url = url; sock = this; } close() { this.closed = true; } }
   const live = await OT.LiveBackend.create({ fetch: fakeFetch, WebSocket: FakeWS });
   const inst = await live.instruments();
-  assert.deepEqual(inst.map((i) => i.symbol), ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT']);
+  assert.deepEqual(inst.map((i) => i.symbol), ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'PAXGUSDT']);
   assert.equal(inst[0].change24h, 1.25);
   assert.ok(sock.url.includes('btcusdt@aggTrade') && sock.url.includes('xrpusdt@miniTicker'));
   for (const tf of Object.keys(IV)) {
