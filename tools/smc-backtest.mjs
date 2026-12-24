@@ -58,7 +58,7 @@ const inWindow = (tSec) => {
 };
 const fmtJst = (tSec) => jst(tSec).toISOString().slice(0, 16).replace('T', ' ') + ' JST';
 
-function backtest(h1, m15, useWindows) {
+function backtest(h1, m15, useWindows, exitMode = 'fixed') {
   const trades = [];
   let openUntil = -1;
   const startIdx = 220;
@@ -76,21 +76,54 @@ function backtest(h1, m15, useWindows) {
     const sl = sig.sl + offset, tp = sig.tp + offset;
     const risk = Math.abs(entry - sl);
     if (!(risk > 0)) continue;
+    // Exit simulation. Modes: fixed (SL/TP only), partial-trail (half at 1R,
+    // SL to breakeven, rest exits on 40% retrace from peak profit or TP),
+    // partial-be (half at 1R + breakeven, rest to TP), trail (no partial).
+    // Intrabar order is unknowable from OHLC: adverse moves are assumed first.
+    const dir = sig.side === 'LONG' ? 1 : -1;
+    let remaining = 1, realizedR = 0, peakR = 0, partialDone = false;
     let exit = null, exitIdx = null, why = '';
-    for (let j = i + 1; j < Math.min(m15.length, i + 1 + 96); j++) {
+    const endJ = Math.min(m15.length, i + 1 + 96);
+    for (let j = i + 1; j < endJ; j++) {
       const b = m15[j];
-      const hitSl = sig.side === 'LONG' ? b.l <= sl : b.h >= sl;
-      const hitTp = sig.side === 'LONG' ? b.h >= tp : b.l <= tp;
-      if (hitSl) { exit = sl; exitIdx = j; why = 'SL'; break; }
-      if (hitTp) { exit = tp; exitIdx = j; why = 'TP'; break; }
+      const favR = dir * ((dir > 0 ? b.h : b.l) - entry) / risk;
+      const advR = dir * ((dir > 0 ? b.l : b.h) - entry) / risk;
+      const stopR = partialDone || exitMode === 'trail' && peakR >= 1
+        ? Math.max(partialDone ? 0 : -1, exitMode.includes('trail') && peakR >= 1 ? peakR * 0.6 : -1)
+        : -1;
+      if (advR <= stopR) {
+        realizedR += remaining * stopR;
+        exit = entry + dir * stopR * risk; exitIdx = j;
+        why = stopR <= -1 ? 'SL' : stopR === 0 ? 'BE' : 'TRAIL';
+        remaining = 0; break;
+      }
+      if (!partialDone && exitMode.startsWith('partial') && favR >= 1) {
+        realizedR += 0.5 * 1; remaining = 0.5; partialDone = true;
+      }
+      peakR = Math.max(peakR, favR);
+      if (favR >= sig.rr) {
+        realizedR += remaining * sig.rr;
+        exit = tp; exitIdx = j; why = 'TP'; remaining = 0; break;
+      }
+      // Trailing check with the peak including this bar: if price already
+      // retraced 40% from the peak within the same bar, exit at that level.
+      if (exitMode.includes('trail') && peakR >= 1 && remaining > 0) {
+        const trailR = Math.max(partialDone ? 0 : -1, peakR * 0.6);
+        const closeR = dir * (b.c - entry) / risk;
+        if (closeR <= trailR) {
+          realizedR += remaining * trailR;
+          exit = entry + dir * trailR * risk; exitIdx = j; why = 'TRAIL'; remaining = 0; break;
+        }
+      }
     }
-    if (exit === null) {
+    if (remaining > 0) {
       exitIdx = Math.min(m15.length - 1, i + 96);
       exit = m15[exitIdx].c; why = 'TIME';
+      realizedR += remaining * dir * (exit - entry) / risk;
     }
-    const pnlUsd = (sig.side === 'LONG' ? exit - entry : entry - exit) - COST;
+    const pnlR = realizedR - COST / risk;
     trades.push({ time: bar.t, side: sig.side, kind: sig.kind, fvg: sig.fvg,
-      entry, sl, tp, exit, why, risk, r: pnlUsd / risk, bars: exitIdx - i });
+      entry, sl, tp, exit, why, risk, r: pnlR, bars: exitIdx - i });
     openUntil = exitIdx;
   }
   return trades;
@@ -110,7 +143,7 @@ function report(label, trades) {
   }, {})).map(([k, v]) => `${k}: ${v.length} trades, ${v.reduce((a, t) => a + t.r, 0).toFixed(2)}R`).join(' / ');
   console.log(`\n== ${label} ==`);
   console.log(`trades ${n}  win ${(100 * wins.length / n).toFixed(1)}%  total ${totalR.toFixed(2)}R  avg ${(totalR / n).toFixed(3)}R/trade`);
-  console.log(`profit factor ${grossLoss > 0 ? (grossWin / grossLoss).toFixed(2) : 'inf'}  max drawdown ${maxDd.toFixed(2)}R  TP ${trades.filter((t) => t.why === 'TP').length} / SL ${trades.filter((t) => t.why === 'SL').length} / TIME ${trades.filter((t) => t.why === 'TIME').length}`);
+  console.log(`profit factor ${grossLoss > 0 ? (grossWin / grossLoss).toFixed(2) : 'inf'}  max drawdown ${maxDd.toFixed(2)}R  exits ${Object.entries(trades.reduce((m, t) => (m[t.why] = (m[t.why] || 0) + 1, m), {})).map(([k, v]) => k + ' ' + v).join(' / ')}`);
   console.log(by('side'));
   console.log(by('kind'));
   if (LIST) for (const t of trades)
@@ -120,5 +153,12 @@ function report(label, trades) {
 const [h1, m15] = await Promise.all([fetchKlines('1h', DAYS), fetchKlines('15m', DAYS)]);
 console.log(`${SYMBOL} backtest: last ${DAYS} days, cost $${COST}/trade, M15 bars ${m15.length}, H1 bars ${h1.length}`);
 console.log(`period ${fmtJst(m15[220].t)} .. ${fmtJst(m15[m15.length - 1].t)}`);
-report('JST windows 12-14 / 17-20 (EA default)', backtest(h1, m15, true));
-report('Full time (InpUseJstWindows=false)', backtest(h1, m15, false));
+const EXIT = opt('exit', 'all');
+if (EXIT === 'all') {
+  for (const mode of ['fixed', 'partial-trail', 'partial-be', 'trail'])
+    report(`JST windows, exit=${mode}`, backtest(h1, m15, true, mode));
+  report('Full time, exit=partial-trail', backtest(h1, m15, false, 'partial-trail'));
+} else {
+  report(`JST windows, exit=${EXIT}`, backtest(h1, m15, true, EXIT));
+  report(`Full time, exit=${EXIT}`, backtest(h1, m15, false, EXIT));
+}
