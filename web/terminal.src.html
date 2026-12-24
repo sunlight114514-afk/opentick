@@ -204,7 +204,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
   </section>
   <aside class="side">
     <div class="tabs" id="sideTabs">
-      <button data-p="ticket" class="on">Order</button><button data-p="domPane">Depth</button><button data-p="watch">Watchlist</button>
+      <button data-p="ticket" class="on">Order</button><button data-p="smcPane">SMC</button><button data-p="domPane">Depth</button><button data-p="watch">Watchlist</button>
     </div>
     <div class="pane on" id="ticket">
       <div class="ticket">
@@ -242,6 +242,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);display:flex;f
         <div class="msg" id="tkMsg"></div>
       </div>
     </div>
+    <div class="pane" id="smcPane"><div class="ticket" id="smcBody"><div class="muted">SMC loading…</div></div></div>
     <div class="pane" id="domPane"><div class="dom" id="dom"></div></div>
     <div class="pane watch" id="watch"></div>
   </aside>
@@ -348,7 +349,7 @@ function renderIndMenu() {
 }
 function selectSymbol(id) {
   S.symbol = id; store.set('symbol', id); S.view.offset = 0; S.selected = null; S.data = null;
-  $('symMenu').classList.remove('open'); syncHeader(); renderQuotes(); loadCandles(); loadDom(); loadReplay(); loadAlerts(); renderWatch(); renderTicket();
+  $('symMenu').classList.remove('open'); syncHeader(); renderQuotes(); loadCandles(); loadDom(); loadReplay(); loadAlerts(); renderWatch(); renderTicket(); if ($('smcPane').classList.contains('on')) loadSmc();
 }
 function renderQuotes() {
   const q = S.quotes[S.symbol] || {}, d = decimals(inst().tick);
@@ -864,14 +865,14 @@ function renderReplay() {
 
 // ---------- order ticket ----------
 const sideTabs = (id, p) => { for (const b of $(id).children) b.classList.toggle('on', b.dataset.p === p); };
-function showSide(p) { sideTabs('sideTabs', p); for (const id of ['ticket', 'domPane', 'watch']) $(id).classList.toggle('on', id === p); }
-$('sideTabs').onclick = (e) => { const p = e.target.dataset.p; if (p) { showSide(p); if (p === 'domPane') loadDom(); if (p === 'watch') renderWatch(); } };
+function showSide(p) { sideTabs('sideTabs', p); for (const id of ['ticket', 'smcPane', 'domPane', 'watch']) $(id).classList.toggle('on', id === p); }
+$('sideTabs').onclick = (e) => { const p = e.target.dataset.p; if (p) { showSide(p); if (p === 'smcPane') loadSmc(); if (p === 'domPane') loadDom(); if (p === 'watch') renderWatch(); } };
 $('tkBuy').onclick = () => { S.side = 'LONG'; renderTicket(); };
 $('tkSell').onclick = () => { S.side = 'SHORT'; renderTicket(); };
 $('tkKinds').onclick = (e) => { const k = e.target.dataset.k; if (k) { S.kind = k; const q = S.quotes[S.symbol] || {}, d = decimals(inst().tick);
   if (k !== 'MARKET' && !$('tkLimit').value) $('tkLimit').value = (q.last || 0).toFixed(d);
   if ((k === 'STOP' || k === 'STOP_LIMIT') && !$('tkStop').value) $('tkStop').value = (q.last || 0).toFixed(d); renderTicket(); } };
-const PRESETS = { 1: [0.01, 0.05, 0.1, 0.5, 1], 2: [0.1, 0.5, 1, 5, 10], 3: [1, 5, 10, 50, 100], 4: [100, 500, 1000, 5000, 10000] };
+const PRESETS = { 1: [0.01, 0.05, 0.1, 0.5, 1], 2: [0.1, 0.5, 1, 5, 10], 3: [1, 5, 10, 50, 100], 4: [100, 500, 1000, 5000, 10000], 5: [0.01, 0.05, 0.1, 0.5, 1] };
 function presets() { return PRESETS[S.symbol] || [0.01, 0.1, 1, 10, 100]; }
 $('tkPresets').onclick = (e) => { const v = e.target.dataset.v; if (v) { $('tkQty').value = v; renderTicket(); } };
 const qtyStep = () => presets()[0];
@@ -905,6 +906,90 @@ $('tkSubmit').onclick = async () => {
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
   clearTimeout(msg.t); msg.t = setTimeout(() => (msg.className = 'msg'), 4000);
 };
+
+
+// ---------- SMC signal panel (H1 bias + M15 sweep/CHoCH or BOS/FVG) ----------
+let smcState = null, smcSeenId = store.get('smcSeenId', '');
+async function loadSmc() {
+  try {
+    const [h1, m15] = await Promise.all([
+      S.be.candles({ symbol: S.symbol, tf: '1h', limit: 200 }),
+      S.be.candles({ symbol: S.symbol, tf: '15m', limit: 200 }),
+    ]);
+    const r = OT.smcAnalyze(h1.candles.slice(0, -1), m15.candles.slice(0, -1));
+    smcState = { ...r, symbolId: S.symbol, symbol: inst().symbol, at: Date.now() };
+    renderSmc();
+    if (r.signal && r.signal.id !== smcSeenId) {
+      smcSeenId = r.signal.id; store.set('smcSeenId', smcSeenId);
+      toast(`SMC ${r.signal.side} · ${inst().symbol}`, `${r.note} / entry ${fp(r.signal.entry)} SL ${fp(r.signal.sl)} TP ${fp(r.signal.tp)}`);
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted')
+        new Notification(`SMC ${r.signal.side} ${inst().symbol}`, { body: r.note });
+    }
+  } catch (e) { $('smcBody').innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+}
+function renderSmc() {
+  const r = smcState; if (!r) return;
+  const d = decimals(inst().tick), sig = r.signal;
+  const biasCls = r.bias === 'LONG' ? 'up' : r.bias === 'SHORT' ? 'down' : '';
+  const ageMin = sig ? Math.max(0, Math.round((Date.now() / 1000 - sig.time) / 60)) : null;
+  $('smcBody').innerHTML = `
+    <div class="head"><span>SMC SIGNAL</span><span class="mono">${esc(r.symbol)}</span></div>
+    <div class="summary mono">
+      <div><span>H1 bias</span><b class="${biasCls}">${r.bias}</b></div>
+      <div><span>Price</span><span>${fp(r.price, d)}</span></div>
+      <div><span>M15 swing high</span><span>${fp(r.levels.swingHigh, d)}</span></div>
+      <div><span>M15 swing low</span><span>${fp(r.levels.swingLow, d)}</span></div>
+    </div>
+    ${sig ? `<div class="summary mono">
+      <div><span>Signal</span><b class="${sig.side === 'LONG' ? 'up' : 'down'}">${sig.side} · ${esc(sig.kind)}${sig.fvg ? ' + FVG' : ''}</b></div>
+      <div><span>Entry (trigger close)</span><span>${fp(sig.entry, d)}</span></div>
+      <div><span>Stop loss</span><span>${fp(sig.sl, d)}</span></div>
+      <div><span>Take profit (1:${sig.rr})</span><span>${fp(sig.tp, d)}</span></div>
+      <div><span>Risk</span><span>${fp(sig.risk, d)}</span></div>
+      <div><span>Signal age</span><span>${ageMin} min</span></div>
+    </div>
+    <div><div class="lbl">Paper volume (units)</div>
+      <div class="field"><input id="smcQty" inputmode="decimal" value="${S.symbol === 5 ? '0.1' : '0.01'}" /></div></div>
+    <button class="submit ${sig.side === 'LONG' ? 'buy' : 'sell'}" id="smcPaper">Paper ${sig.side === 'LONG' ? 'Buy' : 'Sell'} with SL/TP</button>
+    <button class="act" id="smcJson">Download signal.json (for MT5 bridge)</button>`
+    : `<div class="muted">${esc(r.note)}</div>`}
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button class="act" id="smcAlertHi">Alert at swing high</button>
+      <button class="act" id="smcAlertLo">Alert at swing low</button>
+      <button class="act" id="smcNotify">Enable notifications</button>
+      <button class="act" id="smcRefresh">Refresh</button>
+    </div>
+    <div class="muted">GOLD (PAXGUSDT) prices can differ from XM GOLD by a few dollars. Paper trading only here; MT5 execution goes through the bridge EA with its own deviation check.</div>
+    <div class="msg" id="smcMsg"></div>`;
+  const msg = (t, ok) => { const m = $('smcMsg'); if (m) { m.className = 'msg ' + (ok ? 'ok' : 'err'); m.textContent = t; } };
+  $('smcRefresh').onclick = loadSmc;
+  $('smcNotify').onclick = async () => { if (typeof Notification !== 'undefined') msg('Notification: ' + await Notification.requestPermission(), true); };
+  const alertAt = async (price, label) => {
+    if (!price) return;
+    try { await S.be.createAlert({ symbol: S.symbol, kind: 'horizontal', p1: snap(price, inst().tick), label }); loadAlerts(); msg(`Alert set at ${fp(price, d)}`, true); }
+    catch (e) { msg(e.message, false); }
+  };
+  $('smcAlertHi').onclick = () => alertAt(r.levels.swingHigh, 'SMC swing high');
+  $('smcAlertLo').onclick = () => alertAt(r.levels.swingLow, 'SMC swing low');
+  if (sig) {
+    $('smcPaper').onclick = async () => {
+      try {
+        const qty = +$('smcQty').value;
+        const res = await S.be.placeOrder({ symbol: S.symbol, side: sig.side, kind: 'MARKET', qty,
+          price: 0, stop: 0, sl: snap(sig.sl, inst().tick), tp: snap(sig.tp, inst().tick) });
+        msg(res.filled ? 'Paper order filled' : 'Paper order placed', true); loadAccount();
+      } catch (e) { msg(e.message, false); }
+    };
+    $('smcJson').onclick = () => {
+      const payload = { version: 1, symbol: 'XAUUSD', source: 'opentick-smc', bias: r.bias,
+        generatedAt: Math.floor(Date.now() / 1000), signal: { ...sig } };
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+      a.download = 'signal.json'; a.click(); URL.revokeObjectURL(a.href);
+    };
+  }
+}
+setInterval(() => { if ($('smcPane').classList.contains('on')) loadSmc(); }, 30000);
 
 // ---------- depth, watchlist ----------
 function renderDom() {
