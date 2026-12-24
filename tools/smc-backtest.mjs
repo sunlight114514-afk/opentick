@@ -13,6 +13,9 @@
 // Note: this tests the PAXG signal quality. XM GOLD fills differ by the
 // PAXG/XM offset, which the EA compensates; slippage is not modelled.
 import { createRequire } from 'node:module';
+import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const OT = createRequire(import.meta.url)('../web/engine.js');
 const args = process.argv.slice(2);
@@ -28,10 +31,23 @@ const RR = parseFloat(opt('rr', '2'));
 const MAXRISK = parseFloat(opt('maxriskpct', '0.004'));
 const REQUIRE_BIAS = args.includes('--require-bias');
 const REQUIRE_FVG = args.includes('--require-fvg');
+const NP_SPACING_R = parseFloat(opt('np-spacing-r', '0.5'));
+const NP_MAX = parseInt(opt('np-max', '3'), 10);
+const NP_MULT = parseFloat(opt('np-mult', '1.3'));
+const NP_TP_R = parseFloat(opt('np-tp-r', '0.3'));
+const NP_STRICT = args.includes('--np-strict'); // no basket TP in the same bar as an add
+const NP_M1 = args.includes('--np-m1'); // simulate basket path on 1m bars (accurate intrabar order)
+const KIND = opt('kind', ''); // optional: sweep-choch | bos-fvg
 const REST = 'https://data-api.binance.vision';
-const TF_MS = { '15m': 900_000, '1h': 3_600_000 };
+const TF_MS = { '1m': 60_000, '15m': 900_000, '1h': 3_600_000 };
 
 async function fetchKlines(interval, days) {
+  const cacheDir = join(tmpdir(), 'opentick-backtest-cache');
+  const cacheFile = join(cacheDir, `${SYMBOL}-${interval}-${days}d.json`);
+  try {
+    if (Date.now() - statSync(cacheFile).mtimeMs < 6 * 3600_000)
+      return JSON.parse(readFileSync(cacheFile, 'utf8'));
+  } catch (_) { /* no cache yet */ }
   const end = Date.now();
   let start = end - days * 86_400_000 - TF_MS[interval] * 250; // warmup
   const out = [];
@@ -48,7 +64,9 @@ async function fetchKlines(interval, days) {
   }
   // Drop the still-forming last candle and any duplicates.
   const seen = new Set();
-  return out.filter((b) => (seen.has(b.t) ? false : seen.add(b.t))).slice(0, -1);
+  const bars = out.filter((b) => (seen.has(b.t) ? false : seen.add(b.t))).slice(0, -1);
+  try { mkdirSync(cacheDir, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(bars)); } catch (_) {}
+  return bars;
 }
 
 const jst = (tSec) => new Date((tSec + 9 * 3600) * 1000);
@@ -58,7 +76,7 @@ const inWindow = (tSec) => {
 };
 const fmtJst = (tSec) => jst(tSec).toISOString().slice(0, 16).replace('T', ' ') + ' JST';
 
-function backtest(h1, m15, useWindows, exitMode = 'fixed') {
+function backtest(h1, m15, useWindows, exitMode = 'fixed', m1 = null) {
   const trades = [];
   let openUntil = -1;
   const startIdx = 220;
@@ -70,12 +88,54 @@ function backtest(h1, m15, useWindows, exitMode = 'fixed') {
     const r = OT.smcAnalyze(h1Closed, m15.slice(i - 199, i + 1), { rr: RR, maxRiskPct: MAXRISK, requireBias: REQUIRE_BIAS, requireFvg: REQUIRE_FVG });
     const sig = r.signal;
     if (!sig || sig.time !== bar.t) continue; // only fresh triggers, like the bridge
+    if (KIND && sig.kind !== KIND) continue;
     const entryBar = m15[i + 1];
     const entry = entryBar.o;
     const offset = entry - sig.entry;
     const sl = sig.sl + offset, tp = sig.tp + offset;
     const risk = Math.abs(entry - sl);
     if (!(risk > 0)) continue;
+
+    if (exitMode === 'nanpin') {
+      // SMC signal is the first entry; instead of a fixed SL, add positions
+      // every NP_SPACING_R of adverse move (lot x NP_MULT each), take profit
+      // when price returns NP_TP_R (initial-R units) past the weighted
+      // average entry, hard-stop one spacing beyond the last add.
+      const dir = sig.side === 'LONG' ? 1 : -1;
+      const spacing = NP_SPACING_R * risk;
+      const legs = [{ price: entry, w: 1 }];
+      let exit = null, exitIdx = null, why = '';
+      const sim = m1 ? m1.filter((b) => b.t >= entryBar.t && b.t < entryBar.t + 48 * 3600)
+                     : m15.slice(i + 1, Math.min(m15.length, i + 1 + 192));
+      for (let j = 0; j < sim.length; j++) {
+        const b = sim[j];
+        const advPrice = dir > 0 ? b.l : b.h;
+        const favPrice = dir > 0 ? b.h : b.l;
+        // Adds first (conservative: adverse path before favourable).
+        let addedThisBar = false;
+        while (legs.length <= NP_MAX &&
+               dir * (advPrice - entry) <= -spacing * legs.length) {
+          const lvl = entry - dir * spacing * legs.length;
+          legs.push({ price: lvl, w: Math.pow(NP_MULT, legs.length) });
+          addedThisBar = true;
+        }
+        const wSum = legs.reduce((a, l) => a + l.w, 0);
+        const avg = legs.reduce((a, l) => a + l.price * l.w, 0) / wSum;
+        const hardStop = entry - dir * spacing * (NP_MAX + 1);
+        if (dir * (advPrice - hardStop) <= 0) { exit = hardStop; exitIdx = b.t; why = 'BASKET-SL'; break; }
+        const tpPrice = avg + dir * NP_TP_R * risk;
+        if (!(NP_STRICT && addedThisBar) && dir * (favPrice - tpPrice) >= 0) { exit = tpPrice; exitIdx = b.t; why = 'BASKET-TP'; break; }
+        if (j === sim.length - 1) { exit = b.c; exitIdx = b.t; why = 'TIME'; }
+      }
+      const wSum = legs.reduce((a, l) => a + l.w, 0);
+      const pnlUsdPerUnit = legs.reduce((a, l) => a + l.w * dir * (exit - l.price), 0);
+      const pnlR = pnlUsdPerUnit / risk - COST * legs.length / risk;
+      trades.push({ time: bar.t, side: sig.side, kind: sig.kind, fvg: sig.fvg,
+        entry, sl, tp, exit, why: `${why}x${legs.length}`, risk, r: pnlR,
+        bars: Math.round((exitIdx - bar.t) / 900) });
+      openUntil = i + Math.ceil((exitIdx - bar.t) / 900);
+      continue;
+    }
     // Exit simulation. Modes: fixed (SL/TP only), partial-trail (half at 1R,
     // SL to breakeven, rest exits on 40% retrace from peak profit or TP),
     // partial-be (half at 1R + breakeven, rest to TP), trail (no partial).
@@ -151,14 +211,16 @@ function report(label, trades) {
 }
 
 const [h1, m15] = await Promise.all([fetchKlines('1h', DAYS), fetchKlines('15m', DAYS)]);
+const m1 = NP_M1 ? await fetchKlines('1m', DAYS) : null;
+if (m1) console.log(`M1 bars ${m1.length} (basket path simulation)`);
 console.log(`${SYMBOL} backtest: last ${DAYS} days, cost $${COST}/trade, M15 bars ${m15.length}, H1 bars ${h1.length}`);
 console.log(`period ${fmtJst(m15[220].t)} .. ${fmtJst(m15[m15.length - 1].t)}`);
 const EXIT = opt('exit', 'all');
 if (EXIT === 'all') {
-  for (const mode of ['fixed', 'partial-trail', 'partial-be', 'trail'])
-    report(`JST windows, exit=${mode}`, backtest(h1, m15, true, mode));
-  report('Full time, exit=partial-trail', backtest(h1, m15, false, 'partial-trail'));
+  for (const mode of ['fixed', 'partial-trail', 'trail', 'nanpin'])
+    report(`JST windows, exit=${mode}`, backtest(h1, m15, true, mode, m1));
+  report('Full time, exit=partial-trail', backtest(h1, m15, false, 'partial-trail', m1));
 } else {
-  report(`JST windows, exit=${EXIT}`, backtest(h1, m15, true, EXIT));
-  report(`Full time, exit=${EXIT}`, backtest(h1, m15, false, EXIT));
+  report(`JST windows, exit=${EXIT}`, backtest(h1, m15, true, EXIT, m1));
+  report(`Full time, exit=${EXIT}`, backtest(h1, m15, false, EXIT, m1));
 }
