@@ -13,7 +13,7 @@
 // The EA re-checks freshness, price deviation vs XM GOLD, and demo-only mode,
 // so a stale or mismatched signal here cannot by itself place a trade.
 import { createRequire } from 'node:module';
-import { writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { writeFileSync, renameSync, mkdirSync, copyFileSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const OT = createRequire(import.meta.url)('../web/engine.js');
@@ -56,7 +56,21 @@ async function tick() {
   mkdirSync(dirname(OUT) || '.', { recursive: true });
   const tmp = OUT + '.tmp';
   writeFileSync(tmp, JSON.stringify(payload, null, 2));
-  renameSync(tmp, OUT); // atomic: MT5 never reads a half-written file
+  // Atomic rename so MT5 never reads a half-written file. On Windows the
+  // rename can fail with EPERM while MT5 has signal.json open, so retry a
+  // few times, then fall back to a direct copy.
+  let renamed = false;
+  for (let attempt = 0; attempt < 10 && !renamed; attempt++) {
+    try { renameSync(tmp, OUT); renamed = true; }
+    catch (e) {
+      if (e.code !== 'EPERM' && e.code !== 'EBUSY') throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }
+  }
+  if (!renamed) {
+    copyFileSync(tmp, OUT);
+    try { unlinkSync(tmp); } catch (_) { /* tmp cleanup is best-effort */ }
+  }
   const sig = r.signal
     ? `${r.signal.side} ${r.signal.kind} entry=${r.signal.entry.toFixed(2)} sl=${r.signal.sl.toFixed(2)} tp=${r.signal.tp.toFixed(2)} id=${r.signal.id}`
     : 'no signal';
