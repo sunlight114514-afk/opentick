@@ -1051,7 +1051,7 @@
     // Reversal: sweep of a prior swing, close back inside, then CHoCH close.
     for (const dir of [1, -1]) {
       const side = dir > 0 ? 'LONG' : 'SHORT';
-      if (bias !== 'NEUTRAL' && bias !== side) continue;
+      if (bias !== side && (bias !== 'NEUTRAL' || opts.requireBias)) continue;
       const swings = dir > 0 ? sw.lows : sw.highs;
       for (let s = m15.length - 1; s >= Math.max(5, m15.length - freshBars); s--) {
         const prior = [...swings].reverse().find((w) => w.i < s - 1 && w.i >= s - 48);
@@ -1066,6 +1066,7 @@
           const choch = dir > 0 ? m15[c].c > line : m15[c].c < line;
           if (!choch) continue;
           const fvg = hasFvg(m15, s, c + 1, dir);
+          if (opts.requireFvg && !fvg) continue;
           const sig = mk(side, 'sweep-choch', c, dir > 0 ? m15[s].l : m15[s].h,
             { sweepPrice: prior.price, chochLine: line, fvg: !!fvg });
           if (sig) { out.signal = sig; out.note = `${side} sweep + CHoCH${fvg ? ' + FVG' : ''}`; return out; }
